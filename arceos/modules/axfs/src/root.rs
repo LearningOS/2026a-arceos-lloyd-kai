@@ -87,8 +87,14 @@ impl RootDirectory {
         // TODO: more efficient, e.g. trie
         for (i, mp) in self.mounts.iter().enumerate() {
             // skip the first '/'
-            if path.starts_with(&mp.path[1..]) && mp.path.len() - 1 > max_len {
-                max_len = mp.path.len() - 1;
+            let mount_name = &mp.path[1..];
+            // 挂载点必须匹配完整路径分量，避免把 /tmpfile 当作 /tmp 下的文件。
+            if mount_name.len() > max_len
+                && path
+                    .strip_prefix(mount_name)
+                    .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
+            {
+                max_len = mount_name.len();
                 idx = i;
             }
         }
@@ -133,12 +139,17 @@ impl VfsNodeOps for RootDirectory {
     }
 
     fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
-        self.lookup_mounted_fs(src_path, |fs, rest_path| {
-            if rest_path.is_empty() {
-                ax_err!(PermissionDenied) // cannot rename mount points
-            } else {
-                fs.root_dir().rename(rest_path, dst_path)
-            }
+        self.lookup_mounted_fs(src_path, |src_fs, src| {
+            self.lookup_mounted_fs(dst_path, |dst_fs, dst| {
+                if src.is_empty() || dst.is_empty() {
+                    return ax_err!(PermissionDenied); // 挂载点是文件系统边界，不能改名。
+                }
+                if !Arc::ptr_eq(&src_fs, &dst_fs) {
+                    return ax_err!(Unsupported); // 两个文件系统的目录节点不能直接互换。
+                }
+                // 两条路径都相对同一挂载根目录，RAMFS 才能正确判断它们是否同父。
+                src_fs.root_dir().rename(src.trim_start_matches('/'), dst.trim_start_matches('/'))
+            })
         })
     }
 }
@@ -302,9 +313,18 @@ pub(crate) fn set_current_dir(path: &str) -> AxResult {
 }
 
 pub(crate) fn rename(old: &str, new: &str) -> AxResult {
-    if parent_node_of(None, new).lookup(new).is_ok() {
-        warn!("dst file already exist, now remove it");
-        remove_file(None, new)?;
+    if old.is_empty() || new.is_empty() {
+        return ax_err!(InvalidInput);
     }
-    parent_node_of(None, old).rename(old, new)
+    let old = absolute_path(old)?;
+    let new = absolute_path(new)?;
+    match ROOT_DIR.rename(&old, &new) {
+        // FAT 使用 AlreadyExists 告知调用者需要先释放目标名称。先尝试改名，
+        // 源无效或路径跨挂载失败时就不会提前删除有效的目标文件。
+        Err(AxError::AlreadyExists) => {
+            remove_file(None, &new)?;
+            ROOT_DIR.rename(&old, &new)
+        }
+        result => result,
+    }
 }

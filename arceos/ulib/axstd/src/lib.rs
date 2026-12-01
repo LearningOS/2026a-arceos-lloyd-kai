@@ -55,7 +55,11 @@ extern crate alloc;
 
 #[cfg(feature = "alloc")]
 #[doc(no_inline)]
-pub use alloc::{boxed, collections, format, string, vec};
+pub use alloc::{boxed, format, string, vec};
+
+// 裸机 alloc 里的已有集合仍可通过原路径使用，并从这里补充 HashMap。
+#[cfg(feature = "alloc")]
+pub mod collections;
 
 #[doc(no_inline)]
 pub use core::{arch, cell, cmp, hint, marker, mem, ops, ptr, slice, str};

@@ -165,6 +165,42 @@ impl VfsNodeOps for DirNode {
         }
     }
 
+    fn rename(&self, src_path: &str, dst_path: &str) -> VfsResult {
+        let src_path = src_path.trim_start_matches('/');
+        let dst_path = dst_path.trim_start_matches('/');
+        let (src_parent, src_name) = src_path.rsplit_once('/').unwrap_or(("", src_path));
+        let (dst_parent, dst_name) = dst_path.rsplit_once('/').unwrap_or(("", dst_path));
+
+        if matches!(src_name, "" | "." | "..") || matches!(dst_name, "" | "." | "..") {
+            return Err(VfsError::InvalidInput);
+        }
+        if src_parent != dst_parent {
+            return Err(VfsError::Unsupported);
+        }
+        let this = self.this.upgrade().ok_or(VfsError::NotFound)?;
+        let parent = this.lookup(src_parent)?;
+        let dir = parent.as_any().downcast_ref::<DirNode>().ok_or(VfsError::NotADirectory)?;
+
+        // 读源、检查目标和替换目录项共用一把写锁，其他访问者看不到改名进行一半的状态。
+        let mut children = dir.children.write();
+        let source = children.get(src_name).ok_or(VfsError::NotFound)?;
+        if src_name == dst_name {
+            return Ok(());
+        }
+        if let Some(target) = children.get(dst_name) {
+            if target.get_attr()?.is_dir() {
+                return Err(VfsError::IsADirectory);
+            }
+            if source.get_attr()?.is_dir() {
+                return Err(VfsError::NotADirectory);
+            }
+        }
+        // 移动原来的 Arc，文件数据、目录的父节点和已经打开的句柄都维持原有身份。
+        let renamed_node = children.remove(src_name).expect("source is held under the directory lock");
+        children.insert(dst_name.into(), renamed_node);
+        Ok(())
+    }
+
     axfs_vfs::impl_vfs_dir_default! {}
 }
 

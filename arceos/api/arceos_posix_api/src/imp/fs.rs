@@ -116,6 +116,14 @@ pub fn sys_open(filename: *const c_char, flags: c_int, mode: ctypes::mode_t) -> 
     })
 }
 
+/// Read from a regular file at a specific offset without moving its shared cursor.
+pub fn read_file_at(fd: c_int, offset: u64, buf: &mut [u8]) -> LinuxResult<usize> {
+    // mmap 按指定偏移读取。使用 read_at 可避免移动同一文件描述符上的普通读写位置。
+    let file = File::from_fd(fd)?;
+    let count = file.inner.lock().read_at(offset, buf)?;
+    Ok(count)
+}
+
 /// Set the position of the file indicated by `fd`.
 ///
 /// Return its position after seek.

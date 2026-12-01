@@ -16,6 +16,8 @@ mod csrs;
 mod sbi;
 mod loader;
 
+use alloc::boxed::Box;
+use axmm::AddrSpace;
 use vcpu::VmCpuRegisters;
 use riscv::register::{scause, sstatus, stval};
 use csrs::defs::hstatus;
@@ -24,10 +26,17 @@ use csrs::{RiscvCsrTrait, CSR};
 use vcpu::_run_guest;
 use sbi::SbiMessage;
 use loader::load_vm_image;
-use axhal::mem::PhysAddr;
-use crate::regs::GprIndex::{A0, A1};
+use axhal::mem::{phys_to_virt, virt_to_phys, PhysAddr};
+use crate::regs::GprIndex::{self, A0, A1};
 
 const VM_ENTRY: usize = 0x8020_0000;
+const VIRTUAL_HART_ID: usize = 0x1234;
+const VIRTUAL_DEVICE_ADDR: usize = 0x40;
+const VIRTUAL_DEVICE_VALUE: usize = 0x6688;
+
+// Sv39x4 在普通 Sv39 的顶层增加两位索引，根页表需要 2048 项和 16 KiB 对齐。
+#[repr(C, align(16384))]
+struct GuestRoot([u64; 2048]);
 
 #[cfg_attr(feature = "axstd", no_mangle)]
 fn main() {
@@ -45,19 +54,29 @@ fn main() {
     let mut ctx = VmCpuRegisters::default();
     prepare_guest_context(&mut ctx);
 
-    // Setup pagetable for 2nd address mapping.
-    let ept_root = uspace.page_table_root();
-    prepare_vm_pgtable(ept_root);
+    let mut guest_root = Box::new(GuestRoot([0; 2048]));
+    let code_index = (VM_ENTRY >> 30) & 0x1ff;
+    let source_root = phys_to_virt(uspace.page_table_root()).as_ptr().cast::<u64>();
+    // 当前客体只装载一页代码。保留普通页表中指向该页的顶层项，其他顶层项继续为空。
+    // uspace 持有后续的各级页表，在整个客体运行期间都有效。
+    guest_root.0[code_index] = unsafe { source_root.add(code_index).read() };
+    let guest_root_pa = virt_to_phys((guest_root.0.as_ptr() as usize).into());
+    set_guest_translation(Some(guest_root_pa));
 
-    // Kick off vm and wait for it to exit.
-    while !run_guest(&mut ctx) {
-    }
+    while !run_guest(&mut ctx, &uspace) {}
 
-    panic!("Hypervisor ok!");
+    // 客体关机后先停止二阶段地址转换，失效缓存后页表才可以释放。
+    set_guest_translation(None);
+    drop(guest_root);
 }
 
-fn prepare_vm_pgtable(ept_root: PhysAddr) {
-    let hgatp = 8usize << 60 | usize::from(ept_root) >> 12;
+fn set_guest_translation(root: Option<PhysAddr>) {
+    let hgatp = root.map_or(0, |root| {
+        // MODE=8 选择 Sv39x4，低位字段保存物理页号而非字节地址。
+        let address = usize::from(root);
+        assert_eq!(address & (core::mem::align_of::<GuestRoot>() - 1), 0);
+        (8usize << 60) | (address >> 12)
+    });
     unsafe {
         core::arch::asm!(
             "csrw hgatp, {hgatp}",
@@ -67,16 +86,15 @@ fn prepare_vm_pgtable(ept_root: PhysAddr) {
     }
 }
 
-fn run_guest(ctx: &mut VmCpuRegisters) -> bool {
+fn run_guest(ctx: &mut VmCpuRegisters, uspace: &AddrSpace) -> bool {
     unsafe {
         _run_guest(ctx);
     }
 
-    vmexit_handler(ctx)
+    vmexit_handler(ctx, uspace)
 }
 
-#[allow(unreachable_code)]
-fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
+fn vmexit_handler(ctx: &mut VmCpuRegisters, uspace: &AddrSpace) -> bool {
     use scause::{Exception, Trap};
 
     let scause = scause::read();
@@ -101,17 +119,33 @@ fn vmexit_handler(ctx: &mut VmCpuRegisters) -> bool {
                 panic!("bad sbi message! ");
             }
         },
-        Trap::Exception(Exception::IllegalInstruction) => {
-            panic!("Bad instruction: {:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
-        },
-        Trap::Exception(Exception::LoadGuestPageFault) => {
-            panic!("LoadGuestPageFault: stval{:#x} sepc: {:#x}",
-                stval::read(),
-                ctx.guest_regs.sepc
-            );
+        Trap::Exception(reason @ (Exception::IllegalInstruction | Exception::LoadGuestPageFault)) => {
+            let pc = ctx.guest_regs.sepc;
+            let fault_value = stval::read();
+            let mut bytes = [0; 4];
+            // sepc 指向触发陷阱的客体指令。通过已验证的客体映射取指，不依赖 stval 提供指令位。
+            uspace.read(pc.into(), &mut bytes).expect("Cannot read guest instruction");
+            let instruction = u32::from_le_bytes(bytes);
+            let operation = instruction & 0xffff_f07f; // 忽略 rd 所在的 11:7 位。
+            let value = match reason {
+                // CSRRS rd,mhartid,x0 是 csrr 的编码。HS 返回客体的虚拟 hart ID。
+                Exception::IllegalInstruction if operation == 0xf140_2073 => VIRTUAL_HART_ID,
+                // 未映射的 0x40 作为本练习的虚拟设备地址，仿真 ld rd,64(x0) 的结果。
+                Exception::LoadGuestPageFault
+                    if operation == 0x0400_3003 && fault_value == VIRTUAL_DEVICE_ADDR =>
+                {
+                    VIRTUAL_DEVICE_VALUE
+                }
+                _ => panic!(
+                    "Unexpected guest trap {:?}, instruction {:#010x}, sepc {:#x}, stval {:#x}",
+                    reason, instruction, pc, fault_value
+                ),
+            };
+
+            let destination = GprIndex::from_raw((instruction >> 7) & 0x1f).unwrap();
+            ctx.guest_regs.gprs.set_reg(destination, value);
+            // 这两条指令都是 32 位。仿真后推进 PC，否则重入时会重复触发相同陷阱。
+            ctx.guest_regs.sepc += 4;
         },
         _ => {
             panic!(

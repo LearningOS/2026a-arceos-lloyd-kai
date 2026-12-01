@@ -1,6 +1,8 @@
 #![allow(dead_code)]
 
+use alloc::vec::Vec;
 use core::ffi::{c_void, c_char, c_int};
+use memory_addr::{VirtAddr, VirtAddrRange, PAGE_SIZE_4K};
 use axhal::arch::TrapFrame;
 use axhal::trap::{register_trap_handler, SYSCALL};
 use axerrno::LinuxError;
@@ -131,16 +133,80 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
     prot: i32,
     flags: i32,
     fd: i32,
-    _offset: isize,
+    offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    syscall_body!(sys_mmap, {
+        let prot = MmapProt::from_bits(prot).ok_or(LinuxError::EINVAL)?;
+        let flags = MmapFlags::from_bits(flags).ok_or(LinuxError::EINVAL)?;
+        if length == 0 || offset < 0 || offset as usize % PAGE_SIZE_4K != 0 {
+            return Err(LinuxError::EINVAL);
+        }
+
+        // 当前地址空间用独立物理页保存文件内容，适用于私有映射。
+        // 共享映射需要回写，固定地址需要替换已有映射，因此显式返回错误。
+        let supported = MmapFlags::MAP_PRIVATE | MmapFlags::MAP_ANONYMOUS;
+        if !flags.contains(MmapFlags::MAP_PRIVATE)
+            || flags.bits() & !supported.bits() != 0
+            || prot.is_empty()
+        {
+            return Err(LinuxError::EINVAL);
+        }
+
+        // PTE 以页为单位。先检查加法，避免异常长度绕回一个更小的映射。
+        let size = length
+            .checked_add(PAGE_SIZE_4K - 1)
+            .ok_or(LinuxError::ENOMEM)?
+            & !(PAGE_SIZE_4K - 1);
+        let curr = current();
+
+        // 将文件数据先读到内核缓冲区。无效描述符和读取错误发生在建页表之前。
+        let mut data = Vec::new();
+        if !flags.contains(MmapFlags::MAP_ANONYMOUS) {
+            data.try_reserve_exact(length).map_err(|_| LinuxError::ENOMEM)?;
+            data.resize(length, 0);
+            let mut read = 0;
+            while read < length {
+                let file_pos = (offset as u64)
+                    .checked_add(read as u64)
+                    .ok_or(LinuxError::EINVAL)?;
+                let count = api::read_file_at(fd, file_pos, &mut data[read..])?;
+                if count == 0 {
+                    break;
+                }
+                read += count;
+            }
+            // 分配的页默认清零，文件结尾后的内容无须复制。
+            data.truncate(read);
+        }
+
+        let mut aspace = curr.task_ext().aspace.lock();
+        let range = VirtAddrRange::from_start_size(aspace.base(), aspace.size());
+        // 跳过零页，防止分配结果与空指针混淆。非固定地址只是搜索提示。
+        let first = aspace.base().max(VirtAddr::from(PAGE_SIZE_4K));
+        let hint = VirtAddr::from((addr as usize) & !(PAGE_SIZE_4K - 1)).max(first);
+        let start = aspace
+            .find_free_area(hint, size, range)
+            .or_else(|| aspace.find_free_area(first, size, range))
+            .ok_or(LinuxError::ENOMEM)?;
+
+        let mut permissions = MappingFlags::from(prot);
+        // RISC-V 的 W=1、R=0 属于保留编码。可写映射必须允许读取。
+        if permissions.contains(MappingFlags::WRITE) {
+            permissions |= MappingFlags::READ;
+        }
+        aspace.map_alloc(start, size, permissions, true)?;
+        if !data.is_empty() {
+            // write 通过内核的物理内存直映填充新页，用户权限可以从一开始就保持只读。
+            aspace.write(start, &data)?;
+        }
+        Ok(start.as_usize())
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {
